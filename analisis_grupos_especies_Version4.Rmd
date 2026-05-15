@@ -1,0 +1,837 @@
+---
+title: "Agrupación de distribuciones de especies (rasters) por variables ambientales"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  warning = TRUE,
+  message = TRUE
+)
+
+# Estilo tipográfico general (gráficos + etiquetas)
+base_family <- "Arial"
+base_size <- 12
+```
+
+## 1) Parámetros (rutas configuradas)
+
+```{r params}
+species_dir <- "directorio sp"
+env_dir     <- "directorio amb"
+
+out_dir <- file.path(getwd(), "salida_grupos_especies")
+dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+
+# Muestreo de pixeles (para no explotar RAM). Usa NA si tus rasters son pequeños.
+n_pixels_sample <- 50000
+
+# (Opcional) binarizar a presencia/ausencia. NA = mantener continuo (0-1).
+presence_threshold <- NA_real_  # p.ej. 0.5
+
+# Distancia entre especies por patrón espacial:
+# - "pearson": 1 - correlación (recomendado para mapas 0-1)
+# - "bray": Bray-Curtis sobre probabilidades
+species_distance_method <- "pearson"
+
+# NMDS settings
+nmds_k <- 2
+nmds_trymax <- 50
+
+# Número de grupos (clustering)
+k_groups <- 5
+
+# Export de gráficos
+plot_dpi <- 300
+plot_width_in <- 8
+plot_height_in <- 6
+```
+
+## 2) Paquetes y funciones de estilo
+
+```{r packages}
+pkgs <- c("terra", "dplyr", "stringr", "readr", "tibble", "ggplot2", "vegan", "grid")
+to_install <- pkgs[!pkgs %in% rownames(installed.packages())]
+if (length(to_install) > 0) install.packages(to_install, repos = "https://cloud.r-project.org")
+invisible(lapply(pkgs, library, character.only = TRUE))
+
+theme_clean <- function() {
+  ggplot2::theme_minimal(base_family = base_family, base_size = base_size) +
+    ggplot2::theme(
+      panel.grid.minor = ggplot2::element_blank(),
+      legend.title = ggplot2::element_text(size = base_size),
+      legend.text = ggplot2::element_text(size = base_size),
+      axis.title = ggplot2::element_text(size = base_size),
+      axis.text = ggplot2::element_text(size = base_size),
+      plot.title = ggplot2::element_text(size = base_size + 1, face = "bold")
+    )
+}
+
+save_jpg <- function(p, filename) {
+  ggplot2::ggsave(
+    filename = file.path(out_dir, filename),
+    plot = p,
+    width = plot_width_in,
+    height = plot_height_in,
+    dpi = plot_dpi,
+    units = "in",
+    device = "jpeg"
+  )
+}
+```
+
+## 3) Funciones auxiliares
+
+```{r helpers}
+clean_name <- function(x) {
+  x <- basename(x)
+  x <- stringr::str_remove(x, "\\.[A-Za-z0-9]+$")
+  x <- iconv(x, from = "", to = "ASCII//TRANSLIT")
+  x <- stringr::str_replace_all(x, "[^A-Za-z0-9]+", "_")
+  x <- stringr::str_replace_all(x, "_+", "_")
+  x <- stringr::str_replace_all(x, "^_|_$", "")
+  ifelse(nchar(x) == 0, "NA", x)
+}
+
+list_rasters <- function(dir_path) {
+  exts <- c("asc", "ASC", "tif", "tiff", "TIF", "TIFF")
+  files <- unlist(lapply(exts, function(e) list.files(dir_path, pattern = paste0("\\.", e, "$"), full.names = TRUE)))
+  files <- sort(unique(files))
+  if (length(files) == 0) stop("No encontré rasters en: ", dir_path)
+  files
+}
+
+align_to_template <- function(x, template) {
+  if (!terra::same.crs(x, template)) {
+    x <- terra::project(x, template)
+  }
+  terra::resample(x, template, method = "bilinear")
+}
+```
+
+## 4) Cargar y alinear rasters
+
+```{r load-align}
+species_files <- list_rasters(species_dir)
+env_files     <- list_rasters(env_dir)
+
+species_names <- clean_name(species_files)
+env_names     <- clean_name(env_files)
+
+species_rast_list <- lapply(species_files, terra::rast) |> lapply(\(r) r[[1]])
+env_rast_list     <- lapply(env_files, terra::rast)     |> lapply(\(r) r[[1]])
+
+names(species_rast_list) <- species_names
+names(env_rast_list)     <- env_names
+
+# Plantilla: primer raster ambiental
+template <- env_rast_list[[1]]
+
+species_aligned <- lapply(species_rast_list, align_to_template, template = template)
+env_aligned     <- lapply(env_rast_list, align_to_template, template = template)
+
+species_stack <- terra::rast(species_aligned)
+env_stack     <- terra::rast(env_aligned)
+
+names(species_stack) <- species_names
+names(env_stack)     <- env_names
+
+species_stack
+env_stack
+```
+
+## 5) Tabla de pixeles (con muestreo)
+
+```{r pixel-table}
+set.seed(1)
+
+mask_env <- !is.na(sum(env_stack))
+mask_sp  <- !is.na(sum(species_stack))
+mask_all <- mask_env & mask_sp
+
+valid_cells <- which(terra::values(mask_all, mat = FALSE) == 1)
+if (length(valid_cells) == 0) stop("No hay celdas válidas tras alinear (revisa CRS/extent).")
+
+if (!is.na(n_pixels_sample) && length(valid_cells) > n_pixels_sample) {
+  cells_sample <- sample(valid_cells, n_pixels_sample)
+} else {
+  cells_sample <- valid_cells
+}
+
+sp_vals  <- terra::extract(species_stack, cells_sample)[, -1, drop = FALSE]
+env_vals <- terra::extract(env_stack, cells_sample)[, -1, drop = FALSE]
+
+if (is.finite(presence_threshold)) {
+  sp_vals <- ifelse(sp_vals >= presence_threshold, 1, 0)
+}
+
+ok <- complete.cases(env_vals) & complete.cases(sp_vals)
+sp_vals  <- sp_vals[ok, , drop = FALSE]
+env_vals <- env_vals[ok, , drop = FALSE]
+
+if (nrow(sp_vals) < 10) stop("Muy pocos pixeles válidos tras filtrar NA. Revisa datos/máscara.")
+
+env_scaled <- scale(env_vals)
+
+dim(sp_vals)
+dim(env_scaled)
+```
+
+## 6) PCA de variables ambientales
+
+```{r pca}
+pca <- prcomp(env_scaled, center = FALSE, scale. = FALSE)
+
+pca_scores <- as.data.frame(pca$x) |> tibble::rownames_to_column("pixel_id")
+pca_loadings <- as.data.frame(pca$rotation) |> tibble::rownames_to_column("variable")
+
+readr::write_csv(pca_scores,   file.path(out_dir, "PCA_scores_pixels.csv"))
+readr::write_csv(pca_loadings, file.path(out_dir, "PCA_loadings_variables.csv"))
+
+pve <- (pca$sdev^2) / sum(pca$sdev^2)
+pve_df <- data.frame(PC = seq_along(pve), PVE = pve)
+
+p_pve <- ggplot2::ggplot(pve_df, ggplot2::aes(x = PC, y = PVE)) +
+  ggplot2::geom_col(fill = "grey35") +
+  ggplot2::labs(title = "PCA - Varianza explicada", x = "Componente principal", y = "Proporción varianza") +
+  theme_clean()
+
+p_pve
+save_jpg(p_pve, "PCA_varianza_explicada.jpg")
+```
+
+## 7) Distancia entre especies + clustering (k=5) + MDS + NMDS
+
+```{r mds-nmds}
+# ----------------------------
+# 
+# ----------------------------
+sp_vals <- as.matrix(sp_vals)
+storage.mode(sp_vals) <- "double"
+sp_vals[is.infinite(sp_vals)] <- NA_real_
+
+# quitar filas con NA (por seguridad)
+ok2 <- complete.cases(sp_vals)
+sp_vals2 <- sp_vals[ok2, , drop = FALSE]
+
+# quitar especies constantes (sd=0) o inválidas
+sds <- apply(sp_vals2, 2, sd, na.rm = TRUE)
+keep <- is.finite(sds) & (sds > 0)
+
+if (sum(keep) < 2) stop("Tras filtrar especies constantes/invalidas quedan <2 especies; revisa tus rasters o el muestreo.")
+
+diagnostico_especies <- tibble::tibble(
+  species = colnames(sp_vals2),
+  sd = sds,
+  sum = colSums(sp_vals2, na.rm = TRUE),
+  kept = keep
+) |> dplyr::arrange(kept, sd)
+
+readr::write_csv(diagnostico_especies, file.path(out_dir, "diagnostico_sd_suma_especies.csv"))
+
+if (any(!keep)) {
+  message("Especies removidas (varianza cero o invalidez):")
+  message(paste(" -", diagnostico_especies$species[!keep], collapse = "\n"))
+}
+
+sp_vals2 <- sp_vals2[, keep, drop = FALSE]
+
+# ----------------------------
+# Distancias entre especies
+# ----------------------------
+if (species_distance_method == "pearson") {
+  cor_mat <- stats::cor(sp_vals2, use = "pairwise.complete.obs", method = "pearson")
+  dist_mat <- as.dist(1 - cor_mat)
+} else if (species_distance_method == "bray") {
+  dist_mat <- vegan::vegdist(t(sp_vals2), method = "bray")
+} else {
+  stop("species_distance_method no reconocido.")
+}
+
+if (any(!is.finite(dist_mat))) stop("dist_mat contiene NA/Inf; revisa sp_vals2 o el método de distancia.")
+
+# ----------------------------
+# Clustering (5 grupos)
+# ----------------------------
+hc <- hclust(dist_mat, method = "average")
+groups <- cutree(hc, k = k_groups)
+
+groups_tbl <- tibble::tibble(
+  species = colnames(sp_vals2),
+  group = as.integer(groups)
+) |> dplyr::arrange(group, species)
+
+readr::write_csv(groups_tbl, file.path(out_dir, "clusters_5_especies.csv"))
+
+# Dendrograma (base plot) en JPG
+jpeg(file.path(out_dir, "dendrograma_hclust.jpg"), width = plot_width_in, height = plot_height_in, units = "in", res = plot_dpi)
+plot(hc, main = "Dendrograma (hclust average)", xlab = "", sub = "", cex = 0.6)
+rect.hclust(hc, k = k_groups, border = 2:6)
+dev.off()
+
+# ----------------------------
+# MDS clásico
+# ----------------------------
+mds <- cmdscale(dist_mat, k = 2, eig = TRUE)
+mds_df <- tibble::tibble(
+  species = rownames(mds$points),
+  MDS1 = mds$points[, 1],
+  MDS2 = mds$points[, 2]
+) |> dplyr::left_join(groups_tbl, by = "species")
+
+readr::write_csv(mds_df, file.path(out_dir, "MDS_especies.csv"))
+
+p_mds <- ggplot2::ggplot(mds_df, ggplot2::aes(MDS1, MDS2, color = factor(group))) +
+  ggplot2::geom_point(size = 2) +
+  ggplot2::labs(title = "MDS (distancia entre especies)", color = "Grupo") +
+  theme_clean()
+
+p_mds
+save_jpg(p_mds, "MDS_especies_grupos.jpg")
+
+# ----------------------------
+# NMDS (metaMDS)
+# ----------------------------
+nmds <- vegan::metaMDS(dist_mat, k = nmds_k, trymax = nmds_trymax, autotransform = FALSE, trace = 0)
+nmds_pts <- vegan::scores(nmds, display = "sites")
+
+nmds_df <- tibble::tibble(
+  species = rownames(nmds_pts),
+  NMDS1 = nmds_pts[, 1],
+  NMDS2 = nmds_pts[, 2]
+) |> dplyr::left_join(groups_tbl, by = "species")
+
+readr::write_csv(nmds_df, file.path(out_dir, "NMDS_especies.csv"))
+readr::write_csv(tibble::tibble(stress = nmds$stress), file.path(out_dir, "NMDS_stress.csv"))
+
+p_nmds <- ggplot2::ggplot(nmds_df, ggplot2::aes(NMDS1, NMDS2, color = factor(group))) +
+  ggplot2::geom_point(size = 2) +
+  ggplot2::labs(title = paste0("NMDS (stress=", round(nmds$stress, 3), ")"), color = "Grupo") +
+  theme_clean()
+
+p_nmds
+save_jpg(p_nmds, "NMDS_especies_grupos.jpg")
+```
+
+## 8) CCA: especies ~ ambiente
+
+```{r cca}
+# Importante: sp_vals2 se generó filtrando filas con ok2 (complete.cases(sp_vals)).
+# Aplicamos el mismo filtro a env_scaled para mantener mismas filas/pixeles.
+env_scaled2 <- env_scaled[ok2, , drop = FALSE]
+stopifnot(nrow(sp_vals2) == nrow(env_scaled2))
+
+cca_fit <- vegan::cca(sp_vals2 ~ ., data = as.data.frame(env_scaled2))
+
+cca_sp <- as.data.frame(vegan::scores(cca_fit, display = "species"))
+cca_sp$species <- rownames(cca_sp)
+
+cca_bp <- as.data.frame(vegan::scores(cca_fit, display = "bp"))
+cca_bp$variable <- rownames(cca_bp)
+
+readr::write_csv(cca_sp, file.path(out_dir, "CCA_scores_especies.csv"))
+readr::write_csv(cca_bp, file.path(out_dir, "CCA_biplot_variables.csv"))
+readr::write_csv(tibble::tibble(inertia = cca_fit$tot.chi), file.path(out_dir, "CCA_inercia_total.csv"))
+
+cca_sp2 <- dplyr::left_join(cca_sp, groups_tbl, by = "species")
+
+p_cca <- ggplot2::ggplot() +
+  ggplot2::geom_point(
+    data = cca_sp2,
+    ggplot2::aes(x = CCA1, y = CCA2, color = factor(group)),
+    size = 2
+  ) +
+  ggplot2::geom_segment(
+    data = cca_bp,
+    ggplot2::aes(x = 0, y = 0, xend = CCA1, yend = CCA2),
+    arrow = ggplot2::arrow(length = grid::unit(0.15, "inches")),
+    color = "grey30",
+    linewidth = 0.5
+  ) +
+  ggplot2::geom_text(
+    data = cca_bp,
+    ggplot2::aes(x = CCA1, y = CCA2, label = variable),
+    family = base_family,
+    size = 12/ggplot2::.pt,
+    color = "grey10",
+    vjust = -0.6
+  ) +
+  ggplot2::labs(title = "CCA (especies ~ variables ambientales)", color = "Grupo") +
+  theme_clean()
+
+p_cca
+save_jpg(p_cca, "CCA_especies_variables_grupos.jpg")
+```
+
+## 9) Resumen
+
+```{r summary}
+summary_tbl <- tibble::tibble(
+  n_species_original = length(species_names),
+  n_species_usadas = ncol(sp_vals2),
+  n_env_vars = ncol(env_scaled),
+  n_pixels_usados = nrow(sp_vals2),
+  distance_method = species_distance_method,
+  k_groups = k_groups,
+  nmds_stress = nmds$stress
+)
+
+readr::write_csv(summary_tbl, file.path(out_dir, "resumen_general.csv"))
+summary_tbl
+```
+
+## 10) Valoración final: grupos más influenciados por combinaciones de variables ambientales (según CCA)
+
+**Idea:** en CCA, las variables ambientales son vectores (flechas) y las especies (y por tanto los grupos) se posicionan en ese espacio.  
+Estimamos para cada grupo:
+
+- **Fuerza global**: distancia del centroide del grupo al origen (en CCA1–CCA2). Más lejos ⇒ más “estructurado” por el gradiente ambiental capturado por la CCA.
+- **Variables top por grupo**: proyección del centroide del grupo sobre el vector unitario de cada variable (magnitud = influencia relativa; signo = dirección).
+
+```{r group-env-influence}
+stopifnot(all(c("species", "CCA1", "CCA2") %in% colnames(cca_sp)))
+stopifnot(all(c("variable", "CCA1", "CCA2") %in% colnames(cca_bp)))
+
+# Unir especies con grupo
+cca_sp_grp <- cca_sp |>
+  dplyr::select(species, CCA1, CCA2) |>
+  dplyr::left_join(groups_tbl, by = "species")
+
+# Centroides por grupo
+group_centroids <- cca_sp_grp |>
+  dplyr::group_by(group) |>
+  dplyr::summarise(
+    n_species = dplyr::n(),
+    CCA1 = mean(CCA1, na.rm = TRUE),
+    CCA2 = mean(CCA2, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+readr::write_csv(group_centroids, file.path(out_dir, "CCA_centroides_por_grupo.csv"))
+
+# Vectores unitarios de variables (biplot)
+bp <- cca_bp |>
+  dplyr::select(variable, CCA1, CCA2) |>
+  dplyr::mutate(
+    len = sqrt(CCA1^2 + CCA2^2),
+    u1 = ifelse(len > 0, CCA1 / len, NA_real_),
+    u2 = ifelse(len > 0, CCA2 / len, NA_real_)
+  ) |>
+  dplyr::filter(is.finite(u1), is.finite(u2))
+
+# Proyección del centroide del grupo sobre cada vector ambiental
+influence_tbl <- tidyr::crossing(
+  group_centroids |> dplyr::select(group, n_species, CCA1, CCA2),
+  bp |> dplyr::select(variable, u1, u2)
+) |>
+  dplyr::mutate(
+    projection = CCA1 * u1 + CCA2 * u2,  # signo = dirección
+    strength = abs(projection)           # magnitud = fuerza relativa
+  ) |>
+  dplyr::arrange(group, dplyr::desc(strength))
+
+readr::write_csv(influence_tbl, file.path(out_dir, "CCA_influencia_variables_por_grupo_completa.csv"))
+
+# Top N variables por grupo
+top_n <- 5
+top_tbl <- influence_tbl |>
+  dplyr::group_by(group) |>
+  dplyr::slice_max(order_by = strength, n = top_n, with_ties = FALSE) |>
+  dplyr::ungroup()
+
+readr::write_csv(top_tbl, file.path(out_dir, "CCA_top_variables_por_grupo.csv"))
+
+top_tbl
+```
+
+```{r group-env-influence-heatmap}
+# Heatmap: Grupo vs Variable (strength)
+# Para no saturar, usamos las variables "top" globales (por fuerza media).
+
+vars_rank <- influence_tbl |>
+  dplyr::group_by(variable) |>
+  dplyr::summarise(mean_strength = mean(strength, na.rm = TRUE), .groups = "drop") |>
+  dplyr::arrange(dplyr::desc(mean_strength))
+
+n_show <- min(10, nrow(vars_rank))     # <- constante fuera del pipe
+vars_to_plot <- vars_rank$variable[seq_len(n_show)]
+
+heat_df <- influence_tbl |>
+  dplyr::filter(variable %in% vars_to_plot) |>
+  dplyr::mutate(group = factor(group, levels = sort(unique(group))))
+
+p_heat <- ggplot2::ggplot(heat_df, ggplot2::aes(x = variable, y = group, fill = strength)) +
+  ggplot2::geom_tile(color = "white", linewidth = 0.3) +
+  ggplot2::scale_fill_gradient(low = "white", high = "steelblue") +
+  ggplot2::labs(
+    title = "Influencia relativa de variables ambientales por grupo (CCA)",
+    x = "Variable ambiental",
+    y = "Grupo (k=5)",
+    fill = "|proyección|"
+  ) +
+  ggplot2::theme_minimal(base_family = base_family, base_size = base_size) +
+  ggplot2::theme(
+    panel.grid = ggplot2::element_blank(),
+    axis.text.x = ggplot2::element_text(angle = 45, hjust = 1)
+  )
+
+p_heat
+save_jpg(p_heat, "CCA_influencia_variables_por_grupo_heatmap.jpg")
+```
+
+```{r group-env-influence-overall}
+# Fuerza global por grupo (asociación conjunta en el plano CCA1-CCA2)
+group_strength_overall <- group_centroids |>
+  dplyr::mutate(
+    overall_strength = sqrt(CCA1^2 + CCA2^2)
+  ) |>
+  dplyr::arrange(dplyr::desc(overall_strength))
+
+readr::write_csv(group_strength_overall, file.path(out_dir, "CCA_fuerza_global_por_grupo.csv"))
+
+p_overall <- ggplot2::ggplot(group_strength_overall, ggplot2::aes(x = factor(group), y = overall_strength)) +
+  ggplot2::geom_col(fill = "grey35") +
+  ggplot2::labs(
+    title = "Grupos más influenciados por el ambiente (fuerza global en CCA)",
+    x = "Grupo",
+    y = "Fuerza global (||centroide|| en CCA1-CCA2)"
+  ) +
+  theme_clean()
+
+p_overall
+save_jpg(p_overall, "CCA_fuerza_global_por_grupo.jpg")
+
+group_strength_overall
+```
+```{r}
+# ============================================================
+# 12) Recalcular TODO eliminando el grupo más influenciado por el ambiente
+# (según fuerza global del centroide en CCA1-CCA2)
+# Exporta archivos con sufijo: _sin_grupo_mas_influenciado
+# ============================================================
+
+suffix <- "_sin_grupo_mas_influenciado"
+
+# --- 12.1: Determinar grupo más influenciado (requiere group_strength_overall ya calculado)
+if (!exists("group_strength_overall")) stop("No existe group_strength_overall. Ejecuta primero la sección 10 (valoración CCA).")
+
+grp_remove <- group_strength_overall$group[1]
+message("Grupo más influenciado por ambiente (a eliminar): ", grp_remove)
+
+species_to_remove <- groups_tbl$species[groups_tbl$group == grp_remove]
+if (length(species_to_remove) == 0) stop("No se encontraron especies para el grupo a eliminar (", grp_remove, ").")
+
+# --- 12.2: Filtrar matriz de especies (sp_vals2) quitando esas especies
+keep_species <- setdiff(colnames(sp_vals2), species_to_remove)
+if (length(keep_species) < 6) stop("Quedan muy pocas especies tras eliminar el grupo. No es posible reclusterizar en 5 grupos.")
+sp_vals3 <- sp_vals2[, keep_species, drop = FALSE]
+
+# --- 12.3: Recalcular distancias
+if (species_distance_method == "pearson") {
+  cor_mat3 <- stats::cor(sp_vals3, use = "pairwise.complete.obs", method = "pearson")
+  dist_mat3 <- as.dist(1 - cor_mat3)
+} else if (species_distance_method == "bray") {
+  dist_mat3 <- vegan::vegdist(t(sp_vals3), method = "bray")
+} else {
+  stop("species_distance_method no reconocido.")
+}
+if (any(!is.finite(dist_mat3))) stop("dist_mat3 contiene NA/Inf tras filtrar grupo. Revisa sp_vals3.")
+
+# --- 12.4: Clustering (k=5) de nuevo
+hc3 <- hclust(dist_mat3, method = "average")
+groups3 <- cutree(hc3, k = k_groups)
+
+groups_tbl3 <- tibble::tibble(
+  species = colnames(sp_vals3),
+  group = as.integer(groups3)
+) |> dplyr::arrange(group, species)
+
+readr::write_csv(groups_tbl3, file.path(out_dir, paste0("clusters_5_especies", suffix, ".csv")))
+
+# Dendrograma
+jpeg(file.path(out_dir, paste0("dendrograma_hclust", suffix, ".jpg")),
+     width = plot_width_in, height = plot_height_in, units = "in", res = plot_dpi)
+plot(hc3, main = paste0("Dendrograma (sin grupo ", grp_remove, ")"),
+     xlab = "", sub = "", cex = 0.6)
+rect.hclust(hc3, k = k_groups, border = 2:6)
+dev.off()
+
+# --- 12.5: MDS
+mds3 <- cmdscale(dist_mat3, k = 2, eig = TRUE)
+mds_df3 <- tibble::tibble(
+  species = rownames(mds3$points),
+  MDS1 = mds3$points[, 1],
+  MDS2 = mds3$points[, 2]
+) |> dplyr::left_join(groups_tbl3, by = "species")
+
+readr::write_csv(mds_df3, file.path(out_dir, paste0("MDS_especies", suffix, ".csv")))
+
+p_mds3 <- ggplot2::ggplot(mds_df3, ggplot2::aes(MDS1, MDS2, color = factor(group))) +
+  ggplot2::geom_point(size = 2) +
+  ggplot2::labs(title = paste0("MDS (sin grupo ", grp_remove, ")"), color = "Grupo") +
+  theme_clean()
+save_jpg(p_mds3, paste0("MDS_especies_grupos", suffix, ".jpg"))
+
+# --- 12.6: NMDS
+nmds3 <- vegan::metaMDS(dist_mat3, k = nmds_k, trymax = nmds_trymax, autotransform = FALSE, trace = 0)
+nmds_pts3 <- vegan::scores(nmds3, display = "sites")
+
+nmds_df3 <- tibble::tibble(
+  species = rownames(nmds_pts3),
+  NMDS1 = nmds_pts3[, 1],
+  NMDS2 = nmds_pts3[, 2]
+) |> dplyr::left_join(groups_tbl3, by = "species")
+
+readr::write_csv(nmds_df3, file.path(out_dir, paste0("NMDS_especies", suffix, ".csv")))
+readr::write_csv(tibble::tibble(stress = nmds3$stress), file.path(out_dir, paste0("NMDS_stress", suffix, ".csv")))
+
+p_nmds3 <- ggplot2::ggplot(nmds_df3, ggplot2::aes(NMDS1, NMDS2, color = factor(group))) +
+  ggplot2::geom_point(size = 2) +
+  ggplot2::labs(title = paste0("NMDS (sin grupo ", grp_remove, ", stress=", round(nmds3$stress, 3), ")"), color = "Grupo") +
+  theme_clean()
+save_jpg(p_nmds3, paste0("NMDS_especies_grupos", suffix, ".jpg"))
+
+# --- 12.7: CCA (especies ~ ambiente) con las especies restantes
+# env_scaled2 corresponde a las filas usadas en sp_vals2 (ok2 aplicado), así que coincide en filas.
+# Usamos la misma env_scaled2 ya definida.
+if (!exists("env_scaled2")) {
+  env_scaled2 <- env_scaled[ok2, , drop = FALSE]
+}
+stopifnot(nrow(sp_vals3) == nrow(env_scaled2))
+
+cca_fit3 <- vegan::cca(sp_vals3 ~ ., data = as.data.frame(env_scaled2))
+
+cca_sp3 <- as.data.frame(vegan::scores(cca_fit3, display = "species"))
+cca_sp3$species <- rownames(cca_sp3)
+
+cca_bp3 <- as.data.frame(vegan::scores(cca_fit3, display = "bp"))
+cca_bp3$variable <- rownames(cca_bp3)
+
+readr::write_csv(cca_sp3, file.path(out_dir, paste0("CCA_scores_especies", suffix, ".csv")))
+readr::write_csv(cca_bp3, file.path(out_dir, paste0("CCA_biplot_variables", suffix, ".csv")))
+readr::write_csv(tibble::tibble(inertia = cca_fit3$tot.chi), file.path(out_dir, paste0("CCA_inercia_total", suffix, ".csv")))
+
+cca_sp3g <- dplyr::left_join(cca_sp3, groups_tbl3, by = "species")
+
+p_cca3 <- ggplot2::ggplot() +
+  ggplot2::geom_point(
+    data = cca_sp3g,
+    ggplot2::aes(x = CCA1, y = CCA2, color = factor(group)),
+    size = 2
+  ) +
+  ggplot2::geom_segment(
+    data = cca_bp3,
+    ggplot2::aes(x = 0, y = 0, xend = CCA1, yend = CCA2),
+    arrow = ggplot2::arrow(length = grid::unit(0.15, "inches")),
+    color = "grey30",
+    linewidth = 0.5
+  ) +
+  ggplot2::geom_text(
+    data = cca_bp3,
+    ggplot2::aes(x = CCA1, y = CCA2, label = variable),
+    family = base_family,
+    size = 12/ggplot2::.pt,
+    color = "grey10",
+    vjust = -0.6
+  ) +
+  ggplot2::labs(title = paste0("CCA (sin grupo ", grp_remove, ")"), color = "Grupo") +
+  theme_clean()
+
+save_jpg(p_cca3, paste0("CCA_especies_variables_grupos", suffix, ".jpg"))
+
+# --- 12.8: Valoración por grupo (influencia variables) nuevamente
+# Centroides por grupo
+cca_sp_grp3 <- cca_sp3 |>
+  dplyr::select(species, CCA1, CCA2) |>
+  dplyr::left_join(groups_tbl3, by = "species")
+
+group_centroids3 <- cca_sp_grp3 |>
+  dplyr::group_by(group) |>
+  dplyr::summarise(
+    n_species = dplyr::n(),
+    CCA1 = mean(CCA1, na.rm = TRUE),
+    CCA2 = mean(CCA2, na.rm = TRUE),
+    .groups = "drop"
+  )
+readr::write_csv(group_centroids3, file.path(out_dir, paste0("CCA_centroides_por_grupo", suffix, ".csv")))
+
+# Vectores unitarios
+bp3 <- cca_bp3 |>
+  dplyr::select(variable, CCA1, CCA2) |>
+  dplyr::mutate(
+    len = sqrt(CCA1^2 + CCA2^2),
+    u1 = ifelse(len > 0, CCA1 / len, NA_real_),
+    u2 = ifelse(len > 0, CCA2 / len, NA_real_)
+  ) |>
+  dplyr::filter(is.finite(u1), is.finite(u2))
+
+influence_tbl3 <- tidyr::crossing(
+  group_centroids3 |> dplyr::select(group, n_species, CCA1, CCA2),
+  bp3 |> dplyr::select(variable, u1, u2)
+) |>
+  dplyr::mutate(
+    projection = CCA1 * u1 + CCA2 * u2,
+    strength = abs(projection)
+  ) |>
+  dplyr::arrange(group, dplyr::desc(strength))
+
+readr::write_csv(influence_tbl3, file.path(out_dir, paste0("CCA_influencia_variables_por_grupo_completa", suffix, ".csv")))
+
+top_tbl3 <- influence_tbl3 |>
+  dplyr::group_by(group) |>
+  dplyr::slice_max(order_by = strength, n = 5, with_ties = FALSE) |>
+  dplyr::ungroup()
+readr::write_csv(top_tbl3, file.path(out_dir, paste0("CCA_top_variables_por_grupo", suffix, ".csv")))
+
+# Heatmap (top 10 variables por fuerza media)
+vars_rank3 <- influence_tbl3 |>
+  dplyr::group_by(variable) |>
+  dplyr::summarise(mean_strength = mean(strength, na.rm = TRUE), .groups = "drop") |>
+  dplyr::arrange(dplyr::desc(mean_strength))
+
+n_show3 <- min(10, nrow(vars_rank3))
+vars_to_plot3 <- vars_rank3$variable[seq_len(n_show3)]
+
+heat_df3 <- influence_tbl3 |>
+  dplyr::filter(variable %in% vars_to_plot3) |>
+  dplyr::mutate(group = factor(group, levels = sort(unique(group))))
+
+p_heat3 <- ggplot2::ggplot(heat_df3, ggplot2::aes(x = variable, y = group, fill = strength)) +
+  ggplot2::geom_tile(color = "white", linewidth = 0.3) +
+  ggplot2::scale_fill_gradient(low = "white", high = "steelblue") +
+  ggplot2::labs(
+    title = paste0("Influencia por grupo (CCA) - sin grupo ", grp_remove),
+    x = "Variable ambiental",
+    y = "Grupo (k=5)",
+    fill = "|proyección|"
+  ) +
+  ggplot2::theme_minimal(base_family = base_family, base_size = base_size) +
+  ggplot2::theme(
+    panel.grid = ggplot2::element_blank(),
+    axis.text.x = ggplot2::element_text(angle = 45, hjust = 1)
+  )
+save_jpg(p_heat3, paste0("CCA_influencia_variables_por_grupo_heatmap", suffix, ".jpg"))
+
+# Fuerza global por grupo
+group_strength_overall3 <- group_centroids3 |>
+  dplyr::mutate(overall_strength = sqrt(CCA1^2 + CCA2^2)) |>
+  dplyr::arrange(dplyr::desc(overall_strength))
+readr::write_csv(group_strength_overall3, file.path(out_dir, paste0("CCA_fuerza_global_por_grupo", suffix, ".csv")))
+
+p_overall3 <- ggplot2::ggplot(group_strength_overall3, ggplot2::aes(x = factor(group), y = overall_strength)) +
+  ggplot2::geom_col(fill = "grey35") +
+  ggplot2::labs(
+    title = paste0("Fuerza global por grupo (CCA) - sin grupo ", grp_remove),
+    x = "Grupo",
+    y = "Fuerza global (||centroide|| en CCA1-CCA2)"
+  ) +
+  theme_clean()
+save_jpg(p_overall3, paste0("CCA_fuerza_global_por_grupo", suffix, ".jpg"))
+
+# Mensaje final
+message("Re-cálculo finalizado. Archivos con sufijo: ", suffix)
+message("Grupo eliminado: ", grp_remove, " (", length(species_to_remove), " especies)")
+```
+```{r}
+# ============================================================
+# BLOQUE AUTOMÁTICO DE RESULTADOS (texto en prosa + métricas)
+# Requiere que ya se hayan ejecutado PCA, NMDS, CCA y valoración.
+# ============================================================
+
+# Chequeos mínimos
+req <- c("summary_tbl", "pca", "nmds", "groups_tbl", "group_strength_overall", "top_tbl")
+missing_req <- req[!sapply(req, exists)]
+if (length(missing_req) > 0) {
+  stop("Faltan objetos para redactar resultados: ", paste(missing_req, collapse = ", "))
+}
+
+# --- Métricas generales
+n_species_used <- summary_tbl$n_species_usadas[1]
+n_species_original <- summary_tbl$n_species_original[1]
+n_env <- summary_tbl$n_env_vars[1]
+n_pix <- summary_tbl$n_pixels_usados[1]
+
+# --- PCA: varianza explicada PC1 y PC2
+pve <- (pca$sdev^2) / sum(pca$sdev^2)
+pc1 <- round(100 * pve[1], 1)
+pc2 <- round(100 * pve[2], 1)
+
+# --- NMDS stress
+stress <- round(nmds$stress, 3)
+
+# --- Distribución de especies por grupo
+grp_counts <- groups_tbl |>
+  dplyr::count(group, name = "n_species") |>
+  dplyr::arrange(group)
+
+grp_counts_line <- paste0(grp_counts$group, " (n=", grp_counts$n_species, ")", collapse = ", ")
+
+# --- Grupo más influenciado y top variables
+grp_most <- group_strength_overall$group[1]
+most_strength <- round(group_strength_overall$overall_strength[1], 3)
+
+top_most <- top_tbl |>
+  dplyr::filter(group == grp_most) |>
+  dplyr::arrange(dplyr::desc(strength)) |>
+  dplyr::mutate(
+    var_txt = paste0(variable, " (|proj|=", round(strength, 3), ", signo=", ifelse(projection >= 0, "+", "-"), ")")
+  )
+
+top_most_line <- if (nrow(top_most) > 0) paste(top_most$var_txt, collapse = "; ") else "No disponible"
+
+# --- Top variables por grupo (resumen corto)
+top_by_group <- top_tbl |>
+  dplyr::group_by(group) |>
+  dplyr::summarise(
+    top_vars = paste(variable, collapse = ", "),
+    .groups = "drop"
+  ) |>
+  dplyr::arrange(group)
+
+# ============================================================
+# Imprimir resultados como texto en el reporte (Markdown)
+# ============================================================
+
+cat("## Resultados\n\n")
+
+cat(
+  "Se integraron ", n_species_original, " capas de distribución potencial de especies, de las cuales ",
+  n_species_used, " fueron retenidas para los análisis multivariados tras el control de calidad (eliminación de capas constantes o inválidas). ",
+  "El análisis se basó en ", n_pix, " píxeles muestreados y ", n_env, " variables ambientales estandarizadas.\n\n",
+  sep = ""
+)
+
+cat(
+  "La ordenación del ambiente mediante PCA indicó que los dos primeros componentes explicaron el ",
+  pc1, "% (PC1) y ", pc2, "% (PC2) de la variación total, respectivamente, describiendo los principales gradientes ambientales del área.\n\n",
+  sep = ""
+)
+
+cat(
+  "La similitud entre distribuciones de especies se sintetizó mediante ordenación NMDS, obteniéndose una solución bidimensional con stress = ",
+  stress, ", lo que sugiere una representación adecuada de las distancias en el espacio reducido. ",
+  "El agrupamiento jerárquico permitió definir cinco grupos de especies con patrones espaciales similares: ",
+  grp_counts_line, ".\n\n",
+  sep = ""
+)
+
+cat(
+  "En la ordenación canónica (CCA), la valoración por centroides de grupo en el plano CCA1–CCA2 mostró que el grupo ",
+  grp_most, " presentó la mayor estructuración por el gradiente ambiental (fuerza global = ", most_strength, "). ",
+  "Para este grupo, las variables con mayor asociación (según la magnitud de la proyección sobre los vectores ambientales) fueron: ",
+  top_most_line, ".\n\n",
+  sep = ""
+)
+
+cat("De forma complementaria, los principales predictores asociados a cada grupo (top 5 por grupo) fueron:\n\n")
+for (i in seq_len(nrow(top_by_group))) {
+  cat("- **Grupo ", top_by_group$group[i], "**: ", top_by_group$top_vars[i], "\n", sep = "")
+}
+
+cat("\n")
+```
